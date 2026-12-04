@@ -17,11 +17,13 @@
 
 - **Record**: one big button records the microphone. A live sound wave shows how loud you are.
 - **Transcribe on your computer**: speech turns into text with [Whisper](https://github.com/ggml-org/whisper.cpp),
-  running offline. New text appears about every 12 seconds while people talk.
+  running offline. New text appears about every 7 seconds while people talk.
 - **Your own notes**: type notes alongside the recording. The AI reads them too.
 - **AI summary, written locally**: when you press Stop, a local model in [Ollama](https://ollama.com)
   writes an overview, key points, decisions and a to-do list you can tick off. There are five styles:
   general meeting, one-on-one, stand-up, customer call and interview.
+- **Who said what**: after recording, the transcript is split into turns by **Speaker 1, Speaker 2…**
+  (any language, on your computer). Click a name to rename it ("Lan"), and summaries use the names.
 - **Ask about the meeting**: questions like "What did we decide?" or "Write a follow-up email",
   answered only from that meeting.
 - **Find and share**: search all meetings, copy a meeting as text, or save it as a Markdown file.
@@ -102,6 +104,7 @@ requirements: **[build guide](docs/building.md)**.
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) via [whisper-rs](https://github.com/tazz4843/whisper-rs)
 (speech-to-text) · [cpal](https://github.com/RustAudio/cpal) (microphone) ·
 [Ollama](https://ollama.com) (local AI) · [ureq](https://github.com/algesten/ureq) (talking to Ollama) ·
+[tract](https://github.com/sonos/tract) + [3D-Speaker CAM++](https://github.com/modelscope/3D-Speaker) (telling speakers apart) ·
 [Inter](https://rsms.me/inter/) font (Vietnamese and other Latin languages; Chinese, Japanese, Korean,
 Thai and other scripts use the computer's own fonts)
 

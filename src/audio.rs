@@ -351,10 +351,62 @@ impl Resampler {
     }
 }
 
+/// Notices when people stop talking, for "pause when no one speaks". It looks at the recording in
+/// 100 ms steps and follows the room's background noise, so a fan or air-conditioner doesn't count
+/// as talking, while voices (clearly louder than the background for 0.3 s or more) do.
+pub struct VoiceWatch {
+    upto: usize,
+    floor: f32,
+    run: u32,
+    last_voice: usize,
+}
+
+impl VoiceWatch {
+    const STEP: usize = RATE / 10;
+
+    pub fn new(start: usize) -> Self {
+        Self { upto: start, floor: -1.0, run: 0, last_voice: start }
+    }
+
+    /// Look at the samples added since last time.
+    pub fn update(&mut self, buf: &[f32]) {
+        while self.upto + Self::STEP <= buf.len() {
+            let s = &buf[self.upto..self.upto + Self::STEP];
+            let e = (s.iter().map(|x| x * x).sum::<f32>() / Self::STEP as f32).sqrt();
+            if self.floor < 0.0 || e < self.floor {
+                self.floor = e.max(1e-5);
+            } else {
+                // The background estimate creeps up slowly; pauses between words pull it back down.
+                self.floor *= 1.01;
+            }
+            if e > (self.floor * 4.0).max(0.006) {
+                self.run += 1;
+                if self.run >= 3 {
+                    self.last_voice = self.upto + Self::STEP;
+                }
+            } else {
+                self.run = 0;
+            }
+            self.upto += Self::STEP;
+        }
+    }
+
+    /// Seconds of recording since someone last spoke.
+    pub fn silent_secs(&self) -> f32 {
+        self.upto.saturating_sub(self.last_voice) as f32 / RATE as f32
+    }
+
+    /// Start counting again from now (after "Keep recording" or Resume).
+    pub fn reset(&mut self) {
+        self.last_voice = self.upto;
+        self.run = 0;
+    }
+}
+
 /// Find a quiet place near the end of `buf[from..to]` to cut a chunk, so words aren't split.
 pub fn quiet_cut(buf: &[f32], from: usize, to: usize) -> usize {
     let win = RATE / 10; // 100 ms
-    let search_start = to.saturating_sub(RATE * 3).max(from + RATE);
+    let search_start = to.saturating_sub(RATE * 2).max(from + RATE);
     let mut best = to;
     let mut best_e = f32::MAX;
     let mut i = search_start;
@@ -409,5 +461,22 @@ mod tests {
         assert_eq!(classify(K::StreamInvalidated), Severity::Reopen);
         assert!(matches!(classify(K::DeviceNotAvailable), Severity::Stop(_)));
         assert!(matches!(classify(K::PermissionDenied), Severity::Stop(_)));
+    }
+
+    #[test]
+    fn voice_watch_ignores_steady_noise_and_hears_speech() {
+        use super::{VoiceWatch, RATE};
+        // 60 s of a steady fan-like hum (louder than the fixed minimum), then 2 s of "speech", then 10 s hum.
+        let hum = |i: usize| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.04;
+        let mut buf: Vec<f32> = (0..RATE * 60).map(hum).collect();
+        let mut w = VoiceWatch::new(0);
+        w.update(&buf);
+        assert!(w.silent_secs() > 55.0, "hum counted as talking: {}", w.silent_secs());
+        buf.extend((0..RATE * 2).map(|i| (i as f32 * 0.03).sin() * 0.3 * (1 - (i / 8000) % 2) as f32 + hum(i)));
+        buf.extend((0..RATE * 10).map(hum));
+        w.update(&buf);
+        assert!(w.silent_secs() < 11.0 && w.silent_secs() > 9.0, "speech missed: {}", w.silent_secs());
+        w.reset();
+        assert!(w.silent_secs() < 0.2);
     }
 }

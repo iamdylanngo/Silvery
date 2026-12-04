@@ -3,7 +3,7 @@
 use crate::audio::{self, Recorder, RATE};
 use crate::llm::{self, TEMPLATES};
 use crate::markdown;
-use crate::model::{fmt_clock, ChatMsg, Meeting, Settings, Store, UNTITLED};
+use crate::model::{fmt_clock, ChatMsg, Meeting, Segment, Settings, Store, UNTITLED};
 use crate::theme::*;
 use crate::transcribe::{self, Cmd, Job};
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CHUNK_SECS: usize = 12;
+const CHUNK_SECS: usize = 7;
 
 pub enum Msg {
     Models(Result<Vec<String>, String>),
@@ -22,6 +22,12 @@ pub enum Msg {
     Transcribe(transcribe::Out),
     Download(Result<f32, String>),
     MicPermission,
+    /// Speakers found for a meeting: one entry per transcript line (or an error message).
+    /// The transcript regrouped into speaker turns, and the start time of the last line it covers
+    /// (lines added later are kept as they are).
+    Speakers { id: String, result: Result<(Vec<Segment>, i64), String> },
+    /// Progress note while finding speakers (e.g. downloading the voice model).
+    SpeakersStatus(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,6 +56,23 @@ struct Recording {
     rec: Recorder,
     base_ms: i64,
     sent_upto: usize,
+    /// Notices long silences, for "pause when no one speaks".
+    voice: audio::VoiceWatch,
+    /// When the 5-second "pausing soon" warning started.
+    pause_warning: Option<Instant>,
+    /// Paused by Silvery itself because no one spoke (shown until Resume).
+    auto_paused: bool,
+    was_paused: bool,
+}
+
+/// Seconds of warning before Silvery pauses a silent recording.
+const AUTO_PAUSE_WARNING_SECS: f32 = 5.0;
+
+impl Recording {
+    fn new(id: String, rec: Recorder, base_ms: i64, sent_upto: usize) -> Self {
+        let voice = audio::VoiceWatch::new(rec.len());
+        Self { id, rec, base_ms, sent_upto, voice, pause_warning: None, auto_paused: false, was_paused: false }
+    }
 }
 
 struct Generating {
@@ -109,6 +132,13 @@ pub struct App {
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
     show_guide: bool,
+    /// The meeting whose speakers are being found right now, with a progress note.
+    diarizing: Option<(String, String)>,
+    /// Write this meeting's summary once its speakers are known.
+    summary_after_speakers: Option<String>,
+    speakers_error: Option<String>,
+    /// Speaker being renamed: (meeting, speaker, new name).
+    renaming: Option<(String, u32, String)>,
     last_play_seg: Option<usize>,
 }
 
@@ -183,6 +213,10 @@ impl App {
             #[cfg(target_os = "macos")]
             native_menu: None,
             show_guide: false,
+            diarizing: None,
+            summary_after_speakers: None,
+            speakers_error: None,
+            renaming: None,
             last_play_seg: None,
         };
         app.refresh_mics();
@@ -193,6 +227,12 @@ impl App {
                 "notes" => app.tab = Tab::Notes,
                 "ask" => app.tab = Tab::Ask,
                 "settings" => app.show_settings = true,
+                "rename" => {
+                    app.tab = Tab::Transcript;
+                    if let Some(id) = app.selected.clone() {
+                        app.renaming = Some((id, 0, "Lan".into()));
+                    }
+                }
                 "playback" => {
                     if let Some(id) = app.selected.clone() {
                         // made-up audio as long as the example transcript, paused at 0:36
@@ -208,7 +248,18 @@ impl App {
                     if let Some(id) = app.selected.clone() {
                         let rec = Recorder::demo();
                         let sent_upto = rec.len();
-                        app.recording = Some(Recording { id, rec, base_ms: 0, sent_upto });
+                        let mut r = Recording::new(id, rec, 0, sent_upto);
+                        // SILVERY_AUTO_PAUSE=warn|paused pictures the "no one is speaking" states.
+                        match std::env::var("SILVERY_AUTO_PAUSE").as_deref() {
+                            Ok("warn") => r.pause_warning = Some(Instant::now() - Duration::from_millis(1500)),
+                            Ok("paused") => {
+                                r.rec.set_paused(true);
+                                r.was_paused = true;
+                                r.auto_paused = true;
+                            }
+                            _ => {}
+                        }
+                        app.recording = Some(r);
                         app.tab = Tab::Transcript;
                     }
                 }
@@ -499,10 +550,59 @@ impl App {
         match Recorder::start(ctx.clone(), &self.settings.mic) {
             Ok(rec) => {
                 let base_ms = self.meeting(id).map(|m| m.duration_ms).unwrap_or(0);
-                self.recording = Some(Recording { id: id.to_string(), rec, base_ms, sent_upto: 0 });
+                self.recording = Some(Recording::new(id.to_string(), rec, base_ms, 0));
                 self.tab = Tab::Transcript;
             }
             Err(e) => self.mic_error = Some(e),
+        }
+    }
+
+    /// "Pause when no one speaks": after the chosen minutes of silence, warn for 5 seconds
+    /// (talking or "Keep recording" cancels), then pause. Resuming starts the count again.
+    fn watch_silence(&mut self, ctx: &egui::Context) {
+        if self.shot.is_some() {
+            return; // pictures show a fixed state
+        }
+        let enabled = self.settings.auto_pause;
+        let limit = self.settings.auto_pause_minutes.max(1) as f32 * 60.0;
+        let Some(r) = self.recording.as_mut() else { return };
+        let paused = r.rec.is_paused();
+        if paused != r.was_paused {
+            r.was_paused = paused;
+            r.pause_warning = None;
+            if !paused {
+                r.auto_paused = false;
+                r.voice.reset();
+            }
+        }
+        if paused {
+            return;
+        }
+        if let Ok(buf) = r.rec.samples.lock() {
+            r.voice.update(&buf);
+        }
+        if !enabled {
+            r.pause_warning = None;
+            return;
+        }
+        let silent = r.voice.silent_secs();
+        match r.pause_warning {
+            None if silent >= limit => {
+                r.pause_warning = Some(Instant::now());
+                // Bounce the Dock icon / flash the taskbar in case Silvery is in the background.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
+            Some(_) if silent < limit => r.pause_warning = None, // someone spoke
+            Some(t) if t.elapsed().as_secs_f32() >= AUTO_PAUSE_WARNING_SECS => {
+                r.rec.set_paused(true);
+                r.was_paused = true;
+                r.auto_paused = true;
+                r.pause_warning = None;
+            }
+            _ => {}
+        }
+        if r.pause_warning.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -544,10 +644,9 @@ impl App {
             let name = format!("{}-{}.wav", m.id, m.recordings.len() + 1);
             m.recordings.push(name.clone());
             if !self.store.readonly && !samples.is_empty() {
+                // Saved right away (it takes well under a second): finding speakers reads it next.
                 let path = self.store.recordings_dir().join(name);
-                std::thread::spawn(move || {
-                    let _ = audio::write_wav(&path, &samples);
-                });
+                let _ = audio::write_wav(&path, &samples);
             }
         }
         self.touch(&id);
@@ -700,6 +799,34 @@ impl App {
                 }
                 Msg::Download(Ok(p)) => self.downloading = Some(p),
                 Msg::MicPermission => self.refresh_mics(),
+                Msg::SpeakersStatus(note) => {
+                    if let Some(d) = self.diarizing.as_mut() {
+                        d.1 = note;
+                    }
+                }
+                Msg::Speakers { id, result } => {
+                    self.diarizing = None;
+                    match result {
+                        Ok((turns, covered_until)) => {
+                            if let Some(m) = self.meeting_mut(&id) {
+                                apply_speakers(m, turns, covered_until);
+                            }
+                            self.speakers_error = None;
+                            self.touch(&id);
+                        }
+                        Err(e) => self.speakers_error = Some(e),
+                    }
+                    // Now write the summary (with the speakers' names), if that was waiting.
+                    if self.summary_after_speakers.as_deref() == Some(id.as_str()) {
+                        self.summary_after_speakers = None;
+                        if self.ollama == Ollama::Ready && self.generating.is_none() {
+                            if self.selected.as_deref() == Some(id.as_str()) {
+                                self.tab = Tab::Summary;
+                            }
+                            self.start_llm(ctx, &id, LlmKind::Summary);
+                        }
+                    }
+                }
                 Msg::Download(Err(e)) => {
                     self.downloading = None;
                     self.download_error = Some(e);
@@ -716,7 +843,12 @@ impl App {
                     .meeting(&id)
                     .map(|m| !m.transcript.is_empty() || !m.notes.trim().is_empty())
                     .unwrap_or(false);
-                if has_material && self.ollama == Ollama::Ready && self.generating.is_none() {
+                // First find who said what (the summary then uses the names), then summarise.
+                if self.start_find_speakers(ctx, &id) {
+                    if has_material {
+                        self.summary_after_speakers = Some(id.clone());
+                    }
+                } else if has_material && self.ollama == Ollama::Ready && self.generating.is_none() {
                     if self.selected.as_deref() == Some(id.as_str()) {
                         self.tab = Tab::Summary;
                     }
@@ -724,6 +856,49 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Find speakers for a meeting in the background. Returns false if it can't (turned off,
+    /// no transcript or no recording, or already busy).
+    fn start_find_speakers(&mut self, ctx: &egui::Context, id: &str) -> bool {
+        if !self.settings.find_speakers || self.diarizing.is_some() || self.store.readonly {
+            return false;
+        }
+        let Some(m) = self.meeting(id) else { return false };
+        if m.transcript.is_empty() || m.recordings.is_empty() {
+            return false;
+        }
+        let lines: Vec<Segment> = m.transcript.clone();
+        let covered_until = lines.last().map(|s| s.start_ms).unwrap_or(0);
+        let files = m.recordings.clone();
+        let count = m.speaker_count.map(|n| n as usize);
+        let dir = self.store.recordings_dir();
+        let model = self.store.models_dir().join(crate::speakers::MODEL_FILE);
+        let (tx, ctx2, id2) = (self.tx.clone(), ctx.clone(), id.to_string());
+        self.diarizing = Some((id.to_string(), "Finding who said what…".into()));
+        self.speakers_error = None;
+        std::thread::spawn(move || {
+            let note = |s: &str| {
+                let _ = tx.send(Msg::SpeakersStatus(s.to_string()));
+                ctx2.request_repaint();
+            };
+            let result = (|| {
+                if !model.exists() {
+                    note(&format!("Getting the voice model ready ({} MB, once)…", crate::speakers::MODEL_MB));
+                    crate::speakers::download(&model)?;
+                    note("Finding who said what…");
+                }
+                let vp = crate::speakers::Voiceprints::load(&model)?;
+                let audio = crate::playback::meeting_audio(&dir, &files);
+                if audio.is_empty() {
+                    return Err("The recording couldn't be read.".to_string());
+                }
+                Ok((crate::speakers::diarize(&vp, &audio, &lines, count), covered_until))
+            })();
+            let _ = tx.send(Msg::Speakers { id: id2, result });
+            ctx2.request_repaint();
+        });
+        true
     }
 
     // ---------- sidebar ----------
@@ -994,8 +1169,8 @@ impl App {
                             RichText::new(if paused { "Paused" } else { "Recording" }).color(RED).strong().size(15.0),
                         );
                         ui.label(RichText::new(fmt_clock(ms)).monospace().size(15.0).color(TEXT));
-                        ui.add_space(8.0);
-                        sound_wave(ui, &r.rec, paused);
+                        // Buttons first (right side), then the wave fills only the space left between
+                        // the timer and the buttons, so it never runs under Pause / Stop.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let stop = egui::Button::new(RichText::new("      Stop").color(Color32::WHITE).size(14.5))
                                 .fill(RED)
@@ -1010,6 +1185,14 @@ impl App {
                             if ui.add(egui::Button::new(label).min_size(Vec2::new(80.0, 34.0))).clicked() {
                                 action = Some("pause");
                             }
+                            // The wave fills all the space between the timer and the buttons,
+                            // with a clear gap on both sides, and resizes with the window.
+                            let room = ui.available_width() - 2.0 * 16.0;
+                            ui.add_space(16.0);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                sound_wave(ui, &r.rec, paused, room);
+                            });
                         });
                         ctx.request_repaint_after(Duration::from_millis(50));
                     } else {
@@ -1074,6 +1257,51 @@ impl App {
                                 }
                             });
                         });
+                    } else if let Some(t) = r.pause_warning.filter(|_| !paused) {
+                        let left = (AUTO_PAUSE_WARNING_SECS - t.elapsed().as_secs_f32()).ceil().max(1.0) as u32;
+                        let mins = self.settings.auto_pause_minutes.max(1);
+                        ui.add_space(8.0);
+                        Frame::new().fill(Color32::from_rgb(0xFF, 0xF8, 0xEB)).stroke(Stroke::new(1.0, AMBER)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("No one has spoken for {mins} minute{}. Pausing in {left} s…", if mins == 1 { "" } else { "s" }))
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    ui.label(RichText::new("Start talking, or press Keep recording, to carry on.").size(12.5).color(BODY));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let b = egui::Button::new(RichText::new("Keep recording").color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(0.0, 32.0));
+                                    if ui.add(b).clicked() {
+                                        action = Some("keep");
+                                    }
+                                });
+                            });
+                        });
+                    } else if paused && r.auto_paused {
+                        let mins = self.settings.auto_pause_minutes.max(1);
+                        ui.add_space(8.0);
+                        Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Paused because no one spoke for {mins} minute{}.", if mins == 1 { "" } else { "s" }))
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    ui.label(RichText::new("Nothing is recorded while paused. Press Resume when the meeting continues.").size(12.5).color(BODY));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let b = egui::Button::new(RichText::new("Resume").color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(0.0, 32.0));
+                                    if ui.add(b).clicked() {
+                                        action = Some("pause");
+                                    }
+                                });
+                            });
+                        });
                     } else if !paused && quiet_long {
                         ui.add_space(4.0);
                         ui.label(
@@ -1130,6 +1358,12 @@ impl App {
                         ui.label(RichText::new("Getting the speech model ready (one time only)…").size(12.5).color(BODY));
                         ui.add(egui::ProgressBar::new(p).desired_width(180.0).show_percentage());
                     });
+                } else if let Some(note) = self.diarizing.as_ref().filter(|d| d.0 == id).map(|d| d.1.clone()) {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(note).size(12.5).color(BODY));
+                    });
                 } else if self.transcribing || (self.jobs_outstanding > 0 && !here) {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1152,6 +1386,12 @@ impl App {
             Some("pause") => {
                 if let Some(r) = &self.recording {
                     r.rec.set_paused(!r.rec.is_paused());
+                }
+            }
+            Some("keep") => {
+                if let Some(r) = self.recording.as_mut() {
+                    r.voice.reset();
+                    r.pause_warning = None;
                 }
             }
             Some("download") => self.start_download(ctx),
@@ -1329,8 +1569,17 @@ impl App {
         let mut jump: Option<i64> = None;
         let mut current_seg: Option<usize> = None;
         let last_seg = self.last_play_seg;
+        // Speakers: shown when the meeting has a recording to listen to.
+        let speakers_on = self.settings.find_speakers && !recording_here && self.has_audio(id);
+        let diar_note = self.diarizing.as_ref().filter(|d| d.0 == id).map(|d| d.1.clone());
+        let busy_elsewhere = self.diarizing.as_ref().map(|d| d.0 != id).unwrap_or(false);
+        let speakers_error = self.speakers_error.clone();
+        let mut find_now = false;
+        let mut rename_req: Option<(u32, String)> = None;
         let Some(m) = self.meetings.iter().find(|m| m.id == id) else { return };
+        let mut want_count = m.speaker_count;
         let count = m.transcript.len();
+        let has_speakers = m.transcript.iter().any(|s| s.speaker.is_some());
         ui.horizontal(|ui| {
             let words: usize = m.transcript.iter().map(|s| s.text.split_whitespace().count()).sum();
             ui.label(RichText::new(format!("{words} words")).color(MUTED));
@@ -1339,8 +1588,42 @@ impl App {
                     ui.ctx().copy_text(m.transcript_text());
                     copied = true;
                 }
+                if speakers_on && count > 0 {
+                    if let Some(note) = &diar_note {
+                        ui.label(RichText::new(note).size(13.0).color(MUTED));
+                        ui.spinner();
+                    } else {
+                        let label = if has_speakers { "Find speakers again" } else { "Find speakers" };
+                        if ui
+                            .add_enabled(!busy_elsewhere, egui::Button::new(label))
+                            .on_hover_text("Work out who said each line, on this computer")
+                            .clicked()
+                        {
+                            find_now = true;
+                        }
+                    }
+                    let shown = match want_count {
+                        None => "Automatic".to_string(),
+                        Some(n) => format!("{n} people"),
+                    };
+                    egui::ComboBox::from_id_salt("speaker_count")
+                        .selected_text(shown)
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut want_count, None, "Automatic");
+                            for n in 2..=8u32 {
+                                ui.selectable_value(&mut want_count, Some(n), format!("{n} people"));
+                            }
+                        })
+                        .response
+                        .on_hover_text("How many people spoke. Choose it if speakers get mixed up.");
+                    ui.label(RichText::new("Speakers").color(MUTED));
+                }
             });
         });
+        if let (Some(e), true) = (&speakers_error, speakers_on) {
+            ui.label(RichText::new(e).size(12.5).color(RED));
+        }
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1356,6 +1639,30 @@ impl App {
                     return;
                 }
                 for (i, s) in m.transcript.iter().enumerate() {
+                    // The speaker's name above each change of speaker (click it to rename).
+                    if let Some(spk) = s.speaker {
+                        let prev = if i > 0 { m.transcript[i - 1].speaker } else { None };
+                        if prev != Some(spk) {
+                            ui.add_space(if i > 0 { 6.0 } else { 0.0 });
+                            ui.horizontal(|ui| {
+                                ui.add_space(60.0);
+                                let color = speaker_color(spk);
+                                let (d, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().circle_filled(d.center(), 4.0, color);
+                                let name = m.speaker_name(spk);
+                                let r = ui
+                                    .add(egui::Label::new(RichText::new(&name).size(13.5).strong().color(color)).sense(Sense::click()))
+                                    .on_hover_text("Click to rename this speaker");
+                                if r.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if r.clicked() {
+                                    let current = m.speaker_names.get(&spk).cloned().unwrap_or_default();
+                                    rename_req = Some((spk, current));
+                                }
+                            });
+                        }
+                    }
                     let next_start = m.transcript.get(i + 1).map(|x| x.start_ms).unwrap_or(i64::MAX);
                     let current = play_ms.map(|(ms, _)| ms >= s.start_ms && ms < next_start).unwrap_or(false);
                     if current {
@@ -1401,12 +1708,26 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(56.0);
                         ui.spinner();
-                        ui.label(RichText::new("Listening… new text appears about every 12 seconds while people talk.").color(MUTED).italics());
+                        ui.label(RichText::new("Listening… new text appears about every 7 seconds while people talk.").color(MUTED).italics());
                     });
                 }
             });
         if copied {
             self.flash("Transcript copied");
+        }
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == id) {
+            if m.speaker_count != want_count {
+                m.speaker_count = want_count;
+                self.dirty.insert(id.to_string());
+                find_now = true; // regroup with the new number of people
+            }
+        }
+        if find_now {
+            let ctx = ui.ctx().clone();
+            self.start_find_speakers(&ctx, id);
+        }
+        if let Some((spk, name)) = rename_req {
+            self.renaming = Some((id.to_string(), spk, name));
         }
         self.last_play_seg = current_seg;
         if let Some(ms) = jump {
@@ -1712,7 +2033,7 @@ impl App {
                     test_mic = Some(false);
                 }
                 if let Some(t) = &self.mic_test {
-                    ui.horizontal(|ui| sound_wave(ui, t, false));
+                    ui.horizontal(|ui| sound_wave(ui, t, false, 64.0 * 5.0 + 16.0));
                     if !t.heard_anything() && t.started.elapsed().as_secs_f32() > 2.0 {
                         status_chip(ui, RED, &format!("No sound: check the microphone in {}", crate::platform::MIC_SETTINGS));
                     }
@@ -1738,6 +2059,35 @@ impl App {
                         }
                     });
                 }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let mut ap = self.settings.auto_pause;
+                    if ui.checkbox(&mut ap, "Pause recording when no one speaks for").changed() {
+                        self.settings.auto_pause = ap;
+                        changed = true;
+                    }
+                    let mut mins = self.settings.auto_pause_minutes;
+                    ui.add_enabled_ui(ap, |ui| {
+                        egui::ComboBox::from_id_salt("auto_pause_minutes")
+                            .selected_text(format!("{mins} minute{}", if mins == 1 { "" } else { "s" }))
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for m in [1u32, 2, 3, 5, 10, 15, 30] {
+                                    ui.selectable_value(&mut mins, m, format!("{m} minute{}", if m == 1 { "" } else { "s" }));
+                                }
+                            });
+                    });
+                    if mins != self.settings.auto_pause_minutes {
+                        self.settings.auto_pause_minutes = mins;
+                        changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("Silvery warns you for 5 seconds first. Talking, or pressing Keep recording, carries on.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -1803,6 +2153,22 @@ impl App {
                         }
                     }
                 });
+
+                ui.add_space(6.0);
+                let mut fs = self.settings.find_speakers;
+                if ui
+                    .checkbox(&mut fs, "Tell speakers apart (Speaker 1, Speaker 2…)")
+                    .on_hover_text("After recording, work out who said each line. Uses a small voice model (28 MB, downloaded once) on this computer.")
+                    .changed()
+                {
+                    self.settings.find_speakers = fs;
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new("Runs after each recording. Click a speaker's name in the transcript to rename them.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -1890,6 +2256,68 @@ impl App {
         }
     }
 
+    /// Rename a speaker for one meeting ("Speaker 2" → "Lan").
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, spk, mut name)) = self.renaming.clone() else { return };
+        let mut save = false;
+        let mut close = false;
+        let resp = egui::Modal::new(egui::Id::unique("rename-speaker")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new(format!("Rename Speaker {}", spk + 1)).size(17.0).strong().color(TEXT));
+            ui.add_space(6.0);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .id(egui::Id::unique("rename-speaker-field"))
+                    .hint_text("Name, for example Lan")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 7)),
+            );
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                save = true;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Used in this meeting's transcript, summary and Ask. Leave empty to go back to \"Speaker N\".")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if save {
+            let mut had_summary = false;
+            if let Some(m) = self.meeting_mut(&id) {
+                let n = name.trim().to_string();
+                if n.is_empty() {
+                    m.speaker_names.remove(&spk);
+                } else {
+                    m.speaker_names.insert(spk, n);
+                }
+                had_summary = !m.summary.trim().is_empty();
+            }
+            self.touch(&id);
+            self.flash(if had_summary { "Renamed. Press \"Rewrite summary\" to use the new name there too." } else { "Speaker renamed" });
+            self.renaming = None;
+        } else if close {
+            self.renaming = None;
+        } else {
+            self.renaming = Some((id, spk, name));
+        }
+    }
+
     fn toast(&mut self, ctx: &egui::Context) {
         if let Some((msg, t)) = &self.toast {
             if t.elapsed() > Duration::from_millis(2200) {
@@ -1970,6 +2398,56 @@ fn lang_name(code: &str) -> &'static str {
 
 use crate::platform::launch_ollama;
 
+/// Store newly found speaker turns on a meeting. Names given earlier are kept: a new speaker takes
+/// the name of the earlier speaker they overlap with most in time. Lines added after the run started
+/// (later than `covered_until`) are kept unchanged.
+fn apply_speakers(m: &mut Meeting, turns: Vec<Segment>, covered_until: i64) {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let mut names = BTreeMap::new();
+    let mut used = HashSet::new();
+    let found: BTreeSet<u32> = turns.iter().filter_map(|t| t.speaker).collect();
+    for new_id in found {
+        let mut overlap: HashMap<u32, i64> = HashMap::new();
+        for t in turns.iter().filter(|t| t.speaker == Some(new_id)) {
+            for old in m.transcript.iter() {
+                if let Some(o) = old.speaker {
+                    let ov = t.end_ms.min(old.end_ms) - t.start_ms.max(old.start_ms);
+                    if ov > 0 {
+                        *overlap.entry(o).or_default() += ov;
+                    }
+                }
+            }
+        }
+        // The earlier speaker this one overlaps with most; their name carries over if they had one.
+        if let Some((old, _)) = overlap.into_iter().max_by_key(|(_, ov)| *ov) {
+            if let Some(name) = m.speaker_names.get(&old) {
+                if used.insert(old) {
+                    names.insert(new_id, name.clone());
+                }
+            }
+        }
+    }
+    let later: Vec<Segment> = m.transcript.iter().filter(|s| s.start_ms > covered_until).cloned().collect();
+    m.transcript = turns;
+    m.transcript.extend(later);
+    m.speaker_names = names;
+}
+
+/// A distinct colour per speaker.
+fn speaker_color(id: u32) -> Color32 {
+    const COLORS: [Color32; 8] = [
+        Color32::from_rgb(0x4F, 0x5B, 0xE8), // indigo
+        Color32::from_rgb(0xD9, 0x4F, 0x2B), // orange-red
+        Color32::from_rgb(0x1E, 0x9E, 0x6A), // green
+        Color32::from_rgb(0xB0, 0x3C, 0xC8), // purple
+        Color32::from_rgb(0x0E, 0x8F, 0xB8), // teal
+        Color32::from_rgb(0xC2, 0x8A, 0x00), // amber
+        Color32::from_rgb(0xD6, 0x33, 0x84), // pink
+        Color32::from_rgb(0x5E, 0x6B, 0x7A), // slate
+    ];
+    COLORS[id as usize % COLORS.len()]
+}
+
 fn status_chip(ui: &mut egui::Ui, color: Color32, text: &str) {
     Frame::new()
         .fill(color.gamma_multiply(0.12))
@@ -1990,20 +2468,33 @@ fn loudness(rms: f32) -> f32 {
     ((db + 55.0) / 47.0).clamp(0.0, 1.0)
 }
 
-/// A live, scrolling sound wave of the last few seconds, coloured by strength.
-fn sound_wave(ui: &mut egui::Ui, rec: &Recorder, paused: bool) {
-    const BARS: usize = 64;
-    let levels = if paused { vec![0.0; BARS] } else { rec.levels(6.0, BARS) };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(BARS as f32 * 5.0 + 16.0, 40.0), Sense::hover());
+/// A live, scrolling sound wave, coloured by strength. It fills the whole `width` it's given
+/// (so it grows and shrinks with the window); a wider wave shows a longer stretch of time.
+fn sound_wave(ui: &mut egui::Ui, rec: &Recorder, paused: bool, width: f32) {
+    const PITCH: f32 = 6.0; // about one bar every 6 px
+    if width < 12.0 * PITCH + 16.0 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
     let p = ui.painter();
-    let inner = rect.shrink2(Vec2::new(8.0, 5.0));
+    p.rect_filled(rect, 8, Color32::from_rgb(0xF0, 0xF1, 0xF4));
+    let inner = rect.shrink2(Vec2::new(10.0, 6.0));
+    let bars = ((inner.width() / PITCH) as usize).max(12);
+    // Each bar is ~70 ms of sound, so the wave scrolls at the same speed at any width
+    // (between 6 and 30 seconds of history). While paused it freezes, greyed out.
+    let secs = (bars as f32 * 0.07).clamp(6.0, 30.0);
+    let levels = rec.levels(secs, bars);
+    // Spread the bars evenly so they reach both ends exactly.
+    let step = inner.width() / bars as f32;
+    let bar_w = (step * 0.55).clamp(2.0, 4.0);
+    let n = bars as f32;
     let mid = inner.center().y;
     let quiet_c = Color32::from_rgb(0xC9, 0xCB, 0xD3);
     for (i, &rms) in levels.iter().enumerate() {
         let v = loudness(rms);
         let h = (v * inner.height()).max(2.0);
-        let x = inner.left() + i as f32 * 5.0 + 1.5;
-        let c = if v < 0.25 {
+        let x = inner.left() + (i as f32 + 0.5) * step;
+        let c = if paused || v < 0.25 {
             quiet_c
         } else if v < 0.88 {
             GREEN
@@ -2011,9 +2502,9 @@ fn sound_wave(ui: &mut egui::Ui, rec: &Recorder, paused: bool) {
             RED
         };
         // the newest bars are fully opaque, older ones fade a little
-        let fade = 0.45 + 0.55 * (i as f32 / BARS as f32);
+        let fade = 0.4 + 0.6 * (i as f32 / n);
         p.rect_filled(
-            egui::Rect::from_center_size(egui::pos2(x, mid), Vec2::new(3.0, h)),
+            egui::Rect::from_center_size(egui::pos2(x, mid), Vec2::new(bar_w, h)),
             2,
             c.gamma_multiply(fade),
         );
@@ -2056,6 +2547,7 @@ impl eframe::App for App {
             }
         }
         if self.recording.is_some() {
+            self.watch_silence(&ctx);
             self.send_chunk(false);
             if let Some(r) = &self.recording {
                 let ms = r.base_ms + r.rec.len() as i64 * 1000 / RATE as i64;
@@ -2077,6 +2569,7 @@ impl eframe::App for App {
 
         self.settings_window(&ctx);
         self.guide_window(&ctx);
+        self.rename_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.toast(&ctx);
         self.save_dirty(false);
