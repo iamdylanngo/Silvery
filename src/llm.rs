@@ -203,7 +203,9 @@ pub fn summary_messages(m: &crate::model::Meeting, template: usize, notes_langua
     let system = format!(
         "You are a meeting assistant. You write clear, short, accurate meeting notes in Markdown \
          from a transcript and the user's own notes. Only use facts that are in the material; \
-         never invent names, numbers or dates.\n\n\
+         never invent names, numbers or dates. Transcript lines may start with the speaker's name \
+         ('Lan: …'); use those names for who said or will do what (for example as action item owners). \
+         Generic labels like 'Speaker 2' may be used as they are.\n\n\
          Start with one line '# <short meeting title, max 6 words>'. Then {}\n\n{}",
         t.instructions,
         language_rule(notes_language),

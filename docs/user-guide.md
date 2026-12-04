@@ -128,6 +128,12 @@ While recording you see:
 If no sound reaches Silvery for a few seconds, a red message explains what to check
 (microphone permission, a muted microphone, or choosing another microphone).
 
+**Forgot to press Stop?** If no one speaks for 5 minutes, Silvery shows a warning with a 5-second
+countdown and then pauses the recording. Start talking or press **Keep recording** to carry on; after it
+pauses, press **Resume** when the meeting continues. Steady background noise (a fan, air-conditioning)
+doesn't count as talking. Change the minutes, or turn this off, in **Settings › Microphone**
+("Pause recording when no one speaks for…").
+
 > Tip: Silvery records **your microphone**. In a video call it hears the other people through your
 > speakers, so headphones lower their volume in the recording.
 
@@ -138,10 +144,26 @@ If no sound reaches Silvery for a few seconds, a red message explains what to ch
 <img src="images/screenshot-transcript.png" width="820" alt="The transcript tab">
 
 Each line shows the **time** in the meeting and **what was said**. While recording, new text appears
-about every 12 seconds. Silvery waits for a pause, so words aren't cut in half. **Copy** puts the whole
+about every 7 seconds. Silvery waits for a pause, so words aren't cut in half. **Copy** puts the whole
 transcript on the clipboard.
 
 Recording again in the same meeting **adds** to the transcript.
+
+### Who said what (speakers)
+After you press **Stop**, Silvery works out who said each line, on this computer. The transcript is
+regrouped into turns, each with a coloured name: **Speaker 1**, **Speaker 2**, … It works for any language,
+and the summary is written once the speakers are known.
+
+- **Rename a speaker:** click their name (for example *Speaker 2*), type a name such as *Lan* and press
+  **Save**. The name is used in this meeting's transcript, copies, Ask answers and, after
+  **Rewrite summary**, the summary (for example as the owner of action items).
+- **Speakers mixed up?** Next to *Speakers* above the transcript, choose how many people spoke
+  (*2 people*, *3 people*…). Silvery regroups straight away, and names you gave are kept.
+- **Find speakers / Find speakers again:** runs it by hand, for example for meetings recorded before
+  this feature existed.
+- The first time, Silvery downloads a small voice model (28 MB, the open-source 3D-Speaker CAM++ model).
+- Works best when people take turns. When several people talk at once, those moments go to one of them.
+- To turn it off: **Settings › Tell speakers apart**.
 
 ### Playing back a recording
 When a meeting has a recording, the bar next to **Record** shows a **play button**, the time and a

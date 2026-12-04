@@ -5,7 +5,7 @@ Notes for developers: what each part does, how data flows, and the switches used
 ## Overview
 
 ```
- microphone ──cpal──► audio thread ──16 kHz mono──► sample buffer ──12 s chunks──► Whisper worker
+ microphone ──cpal──► audio thread ──16 kHz mono──► sample buffer ──7 s chunks───► Whisper worker
                                                          │                              │
                                                          ▼                              ▼
                                                live sound wave (UI)            transcript segments
@@ -39,8 +39,8 @@ AI, downloads) runs on background threads, which send messages back to the UI ov
 1. `Recorder::start` opens the chosen input with cpal on its own thread. That thread owns the stream,
    because streams can't move between threads on macOS. Each callback mixes to mono, resamples to
    16 kHz (linear) and appends to a shared buffer.
-2. Every frame, the UI checks the buffer. Once 12 s of new audio has built up, it cuts the chunk at the
-   quietest 100 ms in the last 3 s (`audio::quiet_cut`), so words aren't split, and sends it to the
+2. Every frame, the UI checks the buffer. Once 7 s of new audio has built up, it cuts the chunk at the
+   quietest 100 ms in the last 2 s (`audio::quiet_cut`), so words aren't split, and sends it to the
    Whisper worker with its time offset.
 3. The worker loads the model once and transcribes chunks in order. It skips near-silent chunks and
    filters common Whisper "hallucinations" (`[music]`, lone "you", and so on). Chunks that arrive before the
@@ -103,6 +103,32 @@ another app (a terminal or an IDE) is judged by *that* app's permission. If that
 silently hands over silence. Packaging as `Silvery.app` with `NSMicrophoneUsageDescription` makes
 Silvery responsible for itself, so macOS shows its own "allow microphone" prompt. Ad-hoc signatures
 change with every build, so macOS may ask again after an update.
+
+## Speakers (diarization) — `src/speakers.rs`
+
+Runs after the last words of a recording are transcribed (and before the summary), or with **Find speakers**:
+
+1. **Word timings:** Whisper runs with DTW alignment (`dtw_preset` in `transcribe.rs`), so each transcript
+   line keeps `words` with precise times.
+2. **Voiceprints:** 80-band Kaldi-style fbank features (mean-normalised) go through the 3D-Speaker CAM++
+   model (ONNX, run with the pure-Rust `tract` engine on all processor cores). There's one voiceprint per
+   1.5 s window every 0.75 s, skipping windows quieter than the room's background.
+3. **Who:** neighbouring windows are averaged into ~3 s voiceprints and grouped by average-linkage
+   clustering (cosine ≥ 0.6, or exactly *N* groups when the meeting's *Speakers* count is set). In
+   automatic mode, groups heard only briefly are merged into the most similar group.
+4. **When:** every 1.5 s window is matched to the closest speaker. Lone windows between two other speakers
+   go to the closer neighbour, and flickers are smoothed.
+5. **Turns:** each word goes to the speaker at its start time. Consecutive words of one speaker become a
+   turn (split at pauses over 1.5 s or past ~500 characters). Older lines without word timings get the
+   speaker heard most during them.
+
+Names live in `Meeting.speaker_names` (speaker number → name). When speakers are found again, each new
+speaker inherits the name of the earlier speaker they overlap most in time. The model
+(`speaker-campplus-zh-en.onnx`, 28 MB) is downloaded on first use into `models/`.
+
+Checks: `--speaker-test <model.onnx> clip1.wav clip2.wav…` and `--meeting-test clip1.wav clip2.wav…`
+(transcribe + speakers + summary; `SILVERY_RENAME="1=Nam"`, `SILVERY_SPEAKERS=3`, `SILVERY_TIMELINE=1`,
+`SILVERY_WORDS=1`).
 
 ## Fonts
 

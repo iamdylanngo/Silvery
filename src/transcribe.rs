@@ -3,7 +3,7 @@
 use crate::model::Segment;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 pub struct WhisperModel {
     pub id: &'static str,
@@ -80,7 +80,12 @@ pub fn spawn_worker(out: mpsc::Sender<crate::app::Msg>, ctx: egui::Context) -> m
                     continue;
                 }
                 if loaded.as_ref().map(|(p, _)| p != &job.model_path).unwrap_or(true) {
-                    let params = WhisperContextParameters::default();
+                    let mut params = WhisperContextParameters::default();
+                    // Precise word timings (DTW alignment), used to split the transcript by speaker.
+                    if let Some(preset) = dtw_preset(&job.model_path) {
+                        params.dtw_parameters =
+                            DtwParameters { mode: DtwMode::ModelPreset { model_preset: preset }, ..Default::default() };
+                    }
                     match WhisperContext::new_with_params(&job.model_path, params) {
                         Ok(c) => loaded = Some((job.model_path.clone(), c)),
                         Err(e) => {
@@ -124,6 +129,8 @@ fn run(ctx: &WhisperContext, job: &Job) -> Result<(Vec<Segment>, Option<String>)
         job.language.clone()
     };
     p.set_language(Some(lang.as_str()));
+    // Word timings, so the transcript can later be regrouped by speaker.
+    p.set_token_timestamps(true);
     state.full(p, &job.samples).map_err(|e| format!("Transcription failed: {e}"))?;
     let mut segs = Vec::new();
     for i in 0..state.full_n_segments() {
@@ -133,10 +140,42 @@ fn run(ctx: &WhisperContext, job: &Job) -> Result<(Vec<Segment>, Option<String>)
             if t.is_empty() || is_noise(t) || s.no_speech_probability() > 0.8 {
                 continue;
             }
+            // Words: tokens joined up; a token starting with a space begins a new word.
+            // Built from raw bytes: a Chinese or Vietnamese character can be split across two tokens,
+            // so text is only decoded once a word is complete.
+            let mut raw: Vec<(i64, i64, Vec<u8>)> = Vec::new();
+            for k in 0..s.n_tokens() {
+                let Some(tok) = s.get_token(k) else { continue };
+                let bytes = tok.to_bytes().map(|b| b.to_vec()).unwrap_or_default();
+                if bytes.is_empty() || bytes.starts_with(b"[_") || bytes.starts_with(b"<|") {
+                    continue; // timestamps and other special tokens
+                }
+                let d = tok.token_data();
+                // The DTW time (when available) is much more precise than t0/t1.
+                let (t0, t1) = if d.t_dtw >= 0 {
+                    let t = job.offset_ms + d.t_dtw * 10;
+                    (t, t)
+                } else {
+                    (job.offset_ms + d.t0 * 10, job.offset_ms + d.t1 * 10)
+                };
+                match raw.last_mut() {
+                    Some(w) if bytes[0] != b' ' => {
+                        w.2.extend_from_slice(&bytes);
+                        w.1 = w.1.max(t1);
+                    }
+                    _ => raw.push((t0, t1.max(t0), bytes)),
+                }
+            }
+            let words: Vec<crate::model::Word> = raw
+                .into_iter()
+                .map(|(a, b, bytes)| crate::model::Word { start_ms: a, end_ms: b, text: String::from_utf8_lossy(&bytes).into_owned() })
+                .collect();
             segs.push(Segment {
                 start_ms: job.offset_ms + s.start_timestamp() * 10,
                 end_ms: job.offset_ms + s.end_timestamp() * 10,
                 text: t.to_string(),
+                speaker: None,
+                words,
             });
         }
     }
@@ -160,6 +199,19 @@ pub fn language_name(code: &str) -> String {
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         })
         .unwrap_or_else(|| code.to_string())
+}
+
+/// whisper.cpp's alignment settings for each speech model Silvery offers.
+fn dtw_preset(model_path: &std::path::Path) -> Option<DtwModelPreset> {
+    let name = model_path.file_name()?.to_string_lossy().to_string();
+    Some(match name.as_str() {
+        "ggml-base.en.bin" => DtwModelPreset::BaseEn,
+        "ggml-small.en.bin" => DtwModelPreset::SmallEn,
+        "ggml-base.bin" => DtwModelPreset::Base,
+        "ggml-small.bin" => DtwModelPreset::Small,
+        n if n.starts_with("ggml-large-v3-turbo") => DtwModelPreset::LargeV3Turbo,
+        _ => return None,
+    })
 }
 
 fn is_noise(t: &str) -> bool {

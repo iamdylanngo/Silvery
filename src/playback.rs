@@ -26,6 +26,20 @@ pub struct Player {
 }
 
 /// Read one of Silvery's WAV files (16-bit mono 16 kHz) and append its samples.
+/// Read one of Silvery's WAV files (16-bit mono 16 kHz) and append its samples.
+pub fn read_wav_into(path: &Path, out: &mut Vec<i16>) -> std::io::Result<()> {
+    read_wav(path, out)
+}
+
+/// A meeting's whole recording as one 16 kHz mono timeline (the transcript's times match it).
+pub fn meeting_audio(dir: &Path, files: &[String]) -> Vec<f32> {
+    let mut pcm = Vec::new();
+    for f in files {
+        let _ = read_wav(&dir.join(f), &mut pcm);
+    }
+    pcm.into_iter().map(|s| s as f32 / 32768.0).collect()
+}
+
 fn read_wav(path: &Path, out: &mut Vec<i16>) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     let start = bytes

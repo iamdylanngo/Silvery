@@ -9,6 +9,20 @@ pub struct Segment {
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
+    /// Who said it (0 = Speaker 1, …), once speakers have been found.
+    #[serde(default)]
+    pub speaker: Option<u32>,
+    /// When each word was said, so lines can be regrouped into speaker turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Word {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The word as transcribed, usually with its leading space.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,6 +53,12 @@ pub struct Meeting {
     /// Words transcribed per spoken language (e.g. {"vi": 120, "en": 8}).
     #[serde(default)]
     pub spoken: std::collections::BTreeMap<String, u32>,
+    /// Names given to speakers (e.g. 0 → "Lan"); others are shown as "Speaker N".
+    #[serde(default)]
+    pub speaker_names: std::collections::BTreeMap<u32, String>,
+    /// How many people spoke, if the person said so (None = find out automatically).
+    #[serde(default)]
+    pub speaker_count: Option<u32>,
 }
 
 pub const UNTITLED: &str = "Untitled meeting";
@@ -58,6 +78,8 @@ impl Meeting {
             chat: Vec::new(),
             recordings: Vec::new(),
             spoken: Default::default(),
+            speaker_names: Default::default(),
+            speaker_count: None,
         }
     }
 
@@ -66,10 +88,22 @@ impl Meeting {
         self.spoken.iter().max_by_key(|(_, n)| **n).map(|(c, _)| c.as_str())
     }
 
+    /// "Lan", or "Speaker 2" when no name was given.
+    pub fn speaker_name(&self, id: u32) -> String {
+        self.speaker_names
+            .get(&id)
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("Speaker {}", id + 1))
+    }
+
     pub fn transcript_text(&self) -> String {
         let mut out = String::new();
         for s in &self.transcript {
-            out.push_str(&format!("[{}] {}\n", fmt_clock(s.start_ms), s.text.trim()));
+            match s.speaker {
+                Some(id) => out.push_str(&format!("[{}] {}: {}\n", fmt_clock(s.start_ms), self.speaker_name(id), s.text.trim())),
+                None => out.push_str(&format!("[{}] {}\n", fmt_clock(s.start_ms), s.text.trim())),
+            }
         }
         out
     }
@@ -93,7 +127,10 @@ impl Meeting {
         if !self.transcript.is_empty() {
             md.push_str("## Transcript\n\n");
             for s in &self.transcript {
-                md.push_str(&format!("**{}** {}\n\n", fmt_clock(s.start_ms), s.text.trim()));
+                match s.speaker {
+                    Some(id) => md.push_str(&format!("**{}** *{}:* {}\n\n", fmt_clock(s.start_ms), self.speaker_name(id), s.text.trim())),
+                    None => md.push_str(&format!("**{}** {}\n\n", fmt_clock(s.start_ms), s.text.trim())),
+                }
             }
         }
         md
@@ -125,6 +162,23 @@ pub struct Settings {
     /// Language the AI writes summaries and answers in ("auto" = same as the meeting).
     #[serde(default = "auto_lang")]
     pub notes_language: String,
+    /// Tell speakers apart after recording (Speaker 1, Speaker 2…).
+    #[serde(default = "yes")]
+    pub find_speakers: bool,
+    /// Pause the recording (after a 5-second warning) when no one has spoken for a while.
+    #[serde(default = "yes")]
+    pub auto_pause: bool,
+    /// How long "a while" is, in minutes.
+    #[serde(default = "five")]
+    pub auto_pause_minutes: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn five() -> u32 {
+    5
 }
 
 fn auto_lang() -> String {
@@ -142,6 +196,9 @@ impl Default for Settings {
             seen_sample: false,
             mic: String::new(),
             notes_language: auto_lang(),
+            find_speakers: true,
+            auto_pause: true,
+            auto_pause_minutes: 5,
         }
     }
 }
@@ -268,8 +325,12 @@ pub fn sample_meeting() -> Meeting {
             start_ms: *t,
             end_ms: lines.get(i + 1).map(|n| n.0).unwrap_or(t + 8000),
             text: s.to_string(),
+            // who said each line in the example (Speaker 2 has been renamed "Sam")
+            speaker: Some([0, 1, 2, 2, 0, 1, 0, 1, 0][i]),
+            words: Vec::new(),
         })
         .collect();
+    m.speaker_names.insert(1, "Sam".into());
     m.summary = "## Overview\nThe team confirmed the product launch stays on **9 December**. Engineering is on track, onboarding design is ready and only the copy is outstanding.\n\n## Key points\n- The sync bug is fixed; the release is waiting on a final review.\n- New onboarding screens are done; copy needs one more pass.\n- Plan for **8 user interviews** of about 40 minutes next month.\n\n## Decisions\n- Launch date stays on 9 December.\n- All user interviews will be recorded.\n\n## Action items\n- [ ] Send the onboarding screens to Priya today — *Design*\n- [ ] Finish onboarding copy by Thursday — *Priya*\n- [ ] Draft and share the interview plan by Monday — *Sam*\n".into();
     m.chat = vec![
         ChatMsg {
