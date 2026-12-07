@@ -17,7 +17,7 @@
 
 - **Record**: one big button records the microphone. A live sound wave shows how loud you are.
 - **Transcribe on your computer**: speech turns into text with [Whisper](https://github.com/ggml-org/whisper.cpp),
-  running offline. New text appears about every 7 seconds while people talk.
+  running offline. New text appears about every 7 seconds while people talk (every 12 s on slower computers, chosen automatically).
 - **Your own notes**: type notes alongside the recording. The AI reads them too.
 - **AI summary, written locally**: when you press Stop, a local model in [Ollama](https://ollama.com)
   writes an overview, key points, decisions and a to-do list you can tick off. There are five styles:
@@ -44,6 +44,7 @@ Click the download for your computer. The links always fetch the **newest versio
 | 🍎 Mac with an Apple chip (M1, M2, M3, M4…) | **[Silvery for Mac (Apple chip)](../../releases/latest/download/Silvery-macOS-AppleSilicon.zip)** |
 | 🍎 Mac with an Intel chip | **[Silvery for Mac (Intel)](../../releases/latest/download/Silvery-macOS-Intel.zip)** |
 | 🪟 Windows 10/11 PC | **[Silvery for Windows](../../releases/latest/download/Silvery-Windows-x64.zip)** |
+| 🪟 Windows 10/11 PC, faster speech-to-text on the graphics chip (new, being tested) | [Silvery for Windows (GPU)](../../releases/latest/download/Silvery-Windows-x64-GPU.zip) |
 | 🪟 Windows 11 on ARM (Snapdragon laptops) | [Silvery for Windows on ARM](../../releases/latest/download/Silvery-Windows-arm64.zip) |
 | 🐧 Linux PC (Intel/AMD) | **[Silvery for Linux](../../releases/latest/download/Silvery-Linux-x86_64.tar.gz)** |
 | 🐧 Linux on ARM (Ubuntu on Apple-chip Macs, Raspberry Pi 4/5) | [Silvery for Linux on ARM](../../releases/latest/download/Silvery-Linux-arm64.tar.gz) |
@@ -87,7 +88,7 @@ download in `dist/release/`:
 | Windows, Intel/AMD | `.\release\windows-x64.ps1` | Windows (PowerShell) |
 | Windows, ARM | `.\release\windows-arm64.ps1` | Windows on ARM (PowerShell) |
 
-Pushing a version tag makes GitHub run all six and publish a release; see [Releasing](docs/releasing.md).
+Pushing a version tag makes GitHub run them all (plus a Windows graphics-chip build, `windows-x64-gpu.ps1`) and publish a release; see [Releasing](docs/releasing.md).
 For everyday development, plain `cargo build --release` works once the tools are installed. Details and
 requirements: **[build guide](docs/building.md)**.
 

@@ -312,7 +312,7 @@ fn window_prints(vp: &Voiceprints, audio: &[f32], win: usize, hop: usize) -> Vec
     let floor = (0.15 * loud).max(0.003);
     let voiced: Vec<usize> = starts.iter().zip(&levels).filter(|(_, &lv)| lv >= floor).map(|(&s, _)| s).collect();
     // Spread the work over the processor cores.
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let threads = crate::perf::work_threads().clamp(1, 8);
     let per = voiced.len().div_ceil(threads).max(1);
     let mut out: Vec<(i64, Vec<f32>)> = Vec::with_capacity(voiced.len());
     std::thread::scope(|scope| {

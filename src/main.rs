@@ -13,6 +13,7 @@ mod mic;
 mod platform;
 mod playback;
 mod model;
+mod perf;
 mod speakers;
 mod theme;
 mod transcribe;
@@ -97,7 +98,11 @@ fn main() -> eframe::Result<()> {
         let mut m = model::Meeting::new();
         while jobs > 0 {
             match rx.recv() {
-                Ok(app::Msg::Transcribe(transcribe::Out::Segments { segments, .. })) => {
+                Ok(app::Msg::Transcribe(transcribe::Out::Segments { segments, timing, .. })) => {
+                    // How fast speech-to-text runs here (Silvery uses 12 s pieces above 0.4).
+                    if let Some((a, t)) = timing {
+                        println!("piece: {a} ms of audio took {t} ms (ratio {:.2}, {} threads)", t as f32 / a as f32, perf::work_threads());
+                    }
                     m.transcript.extend(segments);
                     jobs -= 1;
                 }

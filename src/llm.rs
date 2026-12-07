@@ -94,6 +94,10 @@ pub fn chat_stream(
     if can_skip_thinking {
         body["think"] = json!(false);
     }
+    // When the AI runs on the processor, leave cores free so the computer stays usable.
+    if let Some(n) = crate::perf::ai_threads() {
+        body["options"]["num_thread"] = json!(n);
+    }
     let a = agent(None);
     let resp = match a.post(&url).send_json(&body) {
         Ok(r) => r,

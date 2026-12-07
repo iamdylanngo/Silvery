@@ -42,7 +42,9 @@ and "Processor: … Intel" means **Intel**. Both need macOS 11 or newer.
 
 ### Windows: `Silvery-Windows-x64.zip` or `Silvery-Windows-arm64.zip`
 Choose **x64** for ordinary Intel/AMD PCs and **arm64** for ARM laptops (for example Snapdragon). Not sure?
-Settings › System › About › *System type*.
+Settings › System › About › *System type*. **`Silvery-Windows-x64-GPU.zip`** (new, still being tested) turns speech
+into text on the graphics chip, which is much faster, especially with the "Any language — best" model. If it
+doesn't start, update the graphics driver or use the standard x64 download.
 1. Right-click the zip › **Extract All…**, and put the folder somewhere you like (for example Documents).
 2. Double-click **Silvery.exe**. If Windows shows "Windows protected your PC", choose **More info ›
    Run anyway**. This is only needed the first time, because Silvery isn't signed with a Microsoft certificate.
@@ -144,7 +146,8 @@ doesn't count as talking. Change the minutes, or turn this off, in **Settings �
 <img src="images/screenshot-transcript.png" width="820" alt="The transcript tab">
 
 Each line shows the **time** in the meeting and **what was said**. While recording, new text appears
-about every 7 seconds. Silvery waits for a pause, so words aren't cut in half. **Copy** puts the whole
+about every 7 seconds (every 12 seconds on slower computers: Silvery notices by itself when it's falling
+behind and switches). Silvery waits for a pause, so words aren't cut in half. **Copy** puts the whole
 transcript on the clipboard.
 
 Recording again in the same meeting **adds** to the transcript.

@@ -5,7 +5,7 @@ Notes for developers: what each part does, how data flows, and the switches used
 ## Overview
 
 ```
- microphone ──cpal──► audio thread ──16 kHz mono──► sample buffer ──7 s chunks───► Whisper worker
+ microphone ──cpal──► audio thread ──16 kHz mono──► sample buffer ──7/12 s chunks► Whisper worker
                                                          │                              │
                                                          ▼                              ▼
                                                live sound wave (UI)            transcript segments
@@ -39,7 +39,7 @@ AI, downloads) runs on background threads, which send messages back to the UI ov
 1. `Recorder::start` opens the chosen input with cpal on its own thread. That thread owns the stream,
    because streams can't move between threads on macOS. Each callback mixes to mono, resamples to
    16 kHz (linear) and appends to a shared buffer.
-2. Every frame, the UI checks the buffer. Once 7 s of new audio has built up, it cuts the chunk at the
+2. Every frame, the UI checks the buffer. Once 7 s (12 s on slower computers, see *Speed* below) of new audio has built up, it cuts the chunk at the
    quietest 100 ms in the last 2 s (`audio::quiet_cut`), so words aren't split, and sends it to the
    Whisper worker with its time offset.
 3. The worker loads the model once and transcribes chunks in order. It skips near-silent chunks and
@@ -129,6 +129,19 @@ speaker inherits the name of the earlier speaker they overlap most in time. The 
 Checks: `--speaker-test <model.onnx> clip1.wav clip2.wav…` and `--meeting-test clip1.wav clip2.wav…`
 (transcribe + speakers + summary; `SILVERY_RENAME="1=Nam"`, `SILVERY_SPEAKERS=3`, `SILVERY_TIMELINE=1`,
 `SILVERY_WORDS=1`).
+
+## Speed on slower computers — `src/perf.rs`
+
+- **Free cores:** Whisper, speaker detection and (off macOS) Ollama's `num_thread` use all but one or two
+  processor threads (`perf::work_threads`, `perf::ai_threads`), so the window and microphone keep running.
+- **Piece length:** recording starts at 7 s pieces when speech-to-text has a graphics chip (Metal, Vulkan,
+  CUDA) or 8+ threads with a "fast" model, else 12 s. Each piece reports *time taken ÷ audio length*;
+  above 0.4, or with two pieces queued, Silvery switches to 12 s, and back to 7 s after three pieces under
+  0.15. If even 12 s pieces take longer than the audio, the record bar suggests a "fast" model.
+  `SILVERY_PACE=1` prints the numbers; `SILVERY_SLOW=1` forces slow mode; `--meeting-test` prints each ratio.
+- **Redraws:** the live sound wave redraws every 50 ms, or every 120 ms in slow mode.
+- **Windows graphics chip:** `release/windows-x64-gpu.ps1` builds with `--features vulkan`
+  (`Silvery-Windows-x64-GPU.zip`); Settings shows which engine a build uses.
 
 ## Fonts
 

@@ -14,6 +14,7 @@ releases automatically on GitHub's own Mac, Linux and Windows machines, using th
 | `Silvery-Linux-arm64.tar.gz` | Linux on ARM | `release/linux-arm64.sh` |
 | `Silvery-Windows-x64.zip` | Windows 10/11 on Intel/AMD PCs | `release/windows-x64.ps1` |
 | `Silvery-Windows-arm64.zip` | Windows 11 on ARM | `release/windows-arm64.ps1` |
+| `Silvery-Windows-x64-GPU.zip` | Windows 10/11, speech-to-text on the graphics chip (Vulkan; experimental) | `release/windows-x64-gpu.ps1` |
 | `SHA256SUMS.txt` | Checksums for checking the downloads | the workflow |
 
 - The **Mac** zips contain `Silvery.app` with its icon and the microphone description macOS needs.

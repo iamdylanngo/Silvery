@@ -13,7 +13,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CHUNK_SECS: usize = 7;
 
 pub enum Msg {
     Models(Result<Vec<String>, String>),
@@ -102,6 +101,8 @@ pub struct App {
     ollama: Ollama,
     recording: Option<Recording>,
     jobs_outstanding: usize,
+    /// How fast speech-to-text keeps up (switches between 7 s and 12 s pieces).
+    pace: crate::perf::Pace,
     transcribing: bool,
     transcribe_error: Option<String>,
     downloading: Option<f32>,
@@ -183,6 +184,7 @@ impl App {
             ollama: Ollama::Checking,
             recording: None,
             jobs_outstanding: 0,
+            pace: Default::default(),
             transcribing: false,
             transcribe_error: None,
             downloading: None,
@@ -547,6 +549,9 @@ impl App {
         if !self.whisper_path().exists() {
             self.start_download(ctx);
         }
+        // Fast or slower computer? Decides 7 s or 12 s pieces; adjusted while recording.
+        crate::perf::guess(&self.settings.whisper_model);
+        self.pace = Default::default();
         match Recorder::start(ctx.clone(), &self.settings.mic) {
             Ok(rec) => {
                 let base_ms = self.meeting(id).map(|m| m.duration_ms).unwrap_or(0);
@@ -614,7 +619,7 @@ impl App {
             if len <= r.sent_upto {
                 return;
             }
-            if !final_chunk && len - r.sent_upto < CHUNK_SECS * RATE {
+            if !final_chunk && len - r.sent_upto < crate::perf::chunk_secs() * RATE {
                 return;
             }
             let cut = if final_chunk { len } else { audio::quiet_cut(&buf, r.sent_upto, len) };
@@ -774,8 +779,18 @@ impl App {
                 }
                 Msg::Transcribe(out) => match out {
                     transcribe::Out::Busy(b) => self.transcribing = b,
-                    transcribe::Out::Segments { meeting_id, segments, lang } => {
+                    transcribe::Out::Segments { meeting_id, segments, lang, timing } => {
                         self.jobs_outstanding = self.jobs_outstanding.saturating_sub(1);
+                        // Too slow for 7-second pieces? Switch to 12 s (and back when it catches up).
+                        if let Some((audio_ms, took_ms)) = timing {
+                            let switched = self.pace.record(audio_ms, took_ms, self.jobs_outstanding).is_some();
+                            if std::env::var("SILVERY_PACE").is_ok() {
+                                if switched {
+                                    eprintln!("pace: switched to {} s pieces", crate::perf::chunk_secs());
+                                }
+                                eprintln!("pace: {audio_ms} ms of audio took {took_ms} ms; queue {}; pieces {} s", self.jobs_outstanding, crate::perf::chunk_secs());
+                            }
+                        }
                         if let Some(m) = self.meeting_mut(&meeting_id) {
                             // Remember which language was spoken, so the notes can be written in it.
                             if let Some(code) = lang {
@@ -1194,7 +1209,8 @@ impl App {
                                 sound_wave(ui, &r.rec, paused, room);
                             });
                         });
-                        ctx.request_repaint_after(Duration::from_millis(50));
+                        // Calmer redraws on slower computers.
+                        ctx.request_repaint_after(Duration::from_millis(crate::perf::wave_redraw_ms()));
                     } else {
                         let rec = egui::Button::new(RichText::new("      Record").color(Color32::WHITE).size(15.0))
                             .fill(if elsewhere { MUTED } else { RED })
@@ -1306,6 +1322,15 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("It has been very quiet for a while. Speak closer to the microphone or choose another one in Settings.")
+                                .size(12.5)
+                                .color(AMBER),
+                        );
+                    }
+                    // Even 12-second pieces can't keep up: suggest a lighter speech model.
+                    if !paused && self.pace.overloaded() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("This computer is falling behind with speech-to-text. For live text, choose a \"fast\" speech model in Settings. Your recording is safe either way.")
                                 .size(12.5)
                                 .color(AMBER),
                         );
@@ -1708,7 +1733,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(56.0);
                         ui.spinner();
-                        ui.label(RichText::new("Listening… new text appears about every 7 seconds while people talk.").color(MUTED).italics());
+                        ui.label(RichText::new(format!("Listening… new text appears about every {} seconds while people talk.", crate::perf::chunk_secs())).color(MUTED).italics());
                     });
                 }
             });
@@ -2093,6 +2118,7 @@ impl App {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("Speech to text (on {})", crate::platform::THIS)).strong().color(TEXT));
+                ui.label(RichText::new(crate::perf::speech_engine_label()).size(12.0).color(MUTED));
                 let mut wm = self.settings.whisper_model.clone();
                 egui::ComboBox::from_id_salt("whisper")
                     .selected_text(transcribe::model_label(&wm))
@@ -2547,6 +2573,12 @@ impl eframe::App for App {
             }
         }
         if self.recording.is_some() {
+            if let Some(r) = &self.recording {
+                r.rec.keep_room();
+            }
+            // The microphone no longer wakes the window, so keep a steady pace here (also while
+            // another meeting is shown), to send speech pieces and watch for silence.
+            ctx.request_repaint_after(Duration::from_millis(crate::perf::wave_redraw_ms().max(100)));
             self.watch_silence(&ctx);
             self.send_chunk(false);
             if let Some(r) = &self.recording {

@@ -86,6 +86,11 @@ fn open_stream(device: &cpal::Device, sh: &Shared, ctl: mpsc::Sender<Ctl>) -> Re
     let mut rs = Resampler::new(in_rate, RATE as f64);
 
     let s = sh.clone();
+    // The microphone callback must never wait: on a busy computer, waiting for the window (a lock,
+    // a redraw request) makes the sound system drop audio ("brief moments skipped"). So sound is
+    // handed over only when the buffer is free, otherwise kept here until the next callback, and
+    // the window redraws on its own timer instead of being woken by every callback.
+    let mut pending: Vec<f32> = Vec::with_capacity(RATE);
     let mut push = move |mono: &[f32]| {
         if s.paused.load(Ordering::Relaxed) {
             s.level.store(0f32.to_bits(), Ordering::Relaxed);
@@ -97,11 +102,15 @@ fn open_stream(device: &cpal::Device, sh: &Shared, ctl: mpsc::Sender<Ctl>) -> Re
         }
         let prev = f32::from_bits(s.level.load(Ordering::Relaxed));
         s.level.store((peak.max(prev * 0.85)).to_bits(), Ordering::Relaxed);
-        let out = rs.process(mono);
-        if let Ok(mut v) = s.samples.lock() {
-            v.extend_from_slice(&out);
+        pending.extend_from_slice(&rs.process(mono));
+        if let Ok(mut v) = s.samples.try_lock() {
+            // Growing a long recording's buffer copies it all; the window makes room ahead of time
+            // (Recorder::keep_room). Only if that hasn't happened for a while is it grown here.
+            if v.capacity() - v.len() >= pending.len() || pending.len() > RATE * 2 {
+                v.extend_from_slice(&pending);
+                pending.clear();
+            }
         }
-        s.ctx.request_repaint();
     };
     let e = sh.clone();
     let err_fn = move |err: cpal::Error| match classify(err.kind()) {
@@ -226,6 +235,17 @@ impl Recorder {
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("The microphone thread stopped unexpectedly.".into()),
+        }
+    }
+
+    /// Called by the window: keeps at least a minute of free space in the sound buffer, so the
+    /// microphone callback never has to grow (copy) it.
+    pub fn keep_room(&self) {
+        if let Ok(mut v) = self.samples.lock() {
+            if v.capacity() - v.len() < RATE * 60 {
+                let more = v.len().max(RATE * 600);
+                v.reserve(more);
+            }
         }
     }
 

@@ -47,7 +47,8 @@ pub struct Job {
 
 pub enum Out {
     /// `lang` is the spoken language the speech engine detected (a code like "vi"), if any.
-    Segments { meeting_id: String, segments: Vec<Segment>, lang: Option<String> },
+    /// `audio_ms` / `took_ms`: the piece's length and how long it took (None if it was skipped as silent).
+    Segments { meeting_id: String, segments: Vec<Segment>, lang: Option<String>, timing: Option<(u64, u64)> },
     Busy(bool),
     Error(String),
 }
@@ -96,8 +97,14 @@ pub fn spawn_worker(out: mpsc::Sender<crate::app::Msg>, ctx: egui::Context) -> m
                 }
                 let ctxw = &loaded.as_ref().unwrap().1;
                 send(Out::Busy(true));
+                let t0 = std::time::Instant::now();
+                let audio_ms = (job.samples.len() * 1000 / crate::audio::RATE) as u64;
+                let skipped = is_silent(&job.samples);
                 match run(ctxw, &job) {
-                    Ok((segments, lang)) => send(Out::Segments { meeting_id: job.meeting_id.clone(), segments, lang }),
+                    Ok((segments, lang)) => {
+                        let timing = (!skipped).then(|| (audio_ms, t0.elapsed().as_millis() as u64));
+                        send(Out::Segments { meeting_id: job.meeting_id.clone(), segments, lang, timing })
+                    }
                     Err(e) => send(Out::Error(e)),
                 }
                 send(Out::Busy(false));
@@ -109,13 +116,13 @@ pub fn spawn_worker(out: mpsc::Sender<crate::app::Msg>, ctx: egui::Context) -> m
 
 fn run(ctx: &WhisperContext, job: &Job) -> Result<(Vec<Segment>, Option<String>), String> {
     // Skip silent chunks: whisper tends to invent text for silence.
-    let rms = (job.samples.iter().map(|x| x * x).sum::<f32>() / job.samples.len().max(1) as f32).sqrt();
-    if job.samples.len() < crate::audio::RATE / 2 || rms < 0.002 {
+    if is_silent(&job.samples) {
         return Ok((Vec::new(), None));
     }
     let mut state = ctx.create_state().map_err(|e| e.to_string())?;
     let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8) as i32;
+    // Leave a core or two free so the window stays responsive.
+    let threads = crate::perf::work_threads().min(8) as i32;
     p.set_n_threads(threads);
     p.set_print_progress(false);
     p.set_print_realtime(false);
@@ -212,6 +219,12 @@ fn dtw_preset(model_path: &std::path::Path) -> Option<DtwModelPreset> {
         n if n.starts_with("ggml-large-v3-turbo") => DtwModelPreset::LargeV3Turbo,
         _ => return None,
     })
+}
+
+/// Too short or too quiet to hold speech.
+fn is_silent(samples: &[f32]) -> bool {
+    let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+    samples.len() < crate::audio::RATE / 2 || rms < 0.002
 }
 
 fn is_noise(t: &str) -> bool {

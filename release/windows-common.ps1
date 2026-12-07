@@ -37,7 +37,8 @@ function Enter-VsDevEnvironment {
 function Build-SilveryWindows {
     param(
         [Parameter(Mandatory)] [string] $RustTarget,   # x86_64-pc-windows-msvc or aarch64-pc-windows-msvc
-        [Parameter(Mandatory)] [string] $Label         # x64 or arm64
+        [Parameter(Mandatory)] [string] $Label,        # x64, x64-GPU or arm64
+        [string] $Features = ""                        # e.g. "vulkan" (speech-to-text on the graphics chip)
     )
 
     $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -113,11 +114,27 @@ function Build-SilveryWindows {
         }
     }
 
+    $cargoArgs = @("build", "--release", "--target", $RustTarget)
+    if ($Features) {
+        $cargoArgs += @("--features", $Features)
+        # Each kind of build keeps its own folder, so switching never reuses the wrong speech engine.
+        $env:CARGO_TARGET_DIR = Join-Path $root "target\release-portable-$($Features -replace '[^a-z0-9]', '-')"
+    }
+    if ($Features -match "vulkan") {
+        # The graphics-chip speech engine is built with the Vulkan SDK (https://vulkan.lunarg.com).
+        # The finished program only needs the graphics driver, which includes Vulkan on Windows 10/11.
+        if (-not $env:VULKAN_SDK) {
+            throw "The Vulkan SDK is missing. Install it from https://vulkan.lunarg.com/sdk/home#windows (or: winget install KhronosGroup.VulkanSDK), open a new PowerShell and run this again."
+        }
+        $env:PATH = "$(Join-Path $env:VULKAN_SDK 'Bin');$env:PATH"
+        Write-Host "==> Using the Vulkan SDK in $env:VULKAN_SDK"
+    }
+
     # Build, keeping a copy of the output so the first real errors can be shown at the end.
     $log = Join-Path ([System.IO.Path]::GetTempPath()) "silvery-build-$Label.log"
     $previous = $ErrorActionPreference
     $ErrorActionPreference = "Continue"   # compiler messages on stderr aren't failures by themselves
-    & cargo build --release --target $RustTarget 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
+    & cargo @cargoArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
     $code = $LASTEXITCODE
     $ErrorActionPreference = $previous
     if ($code -ne 0) {
@@ -141,6 +158,11 @@ function Build-SilveryWindows {
 
     Copy-Item (Join-Path $env:CARGO_TARGET_DIR "$RustTarget\release\silvery.exe") (Join-Path $stage "Silvery.exe")
     Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
+    $gpuNote = ""
+    if ($Features -match "vulkan") {
+        $gpuNote = "4. This version turns speech into text on the graphics chip (much faster). If Silvery doesn't start,`r`n" +
+                   "   update the graphics driver (Intel, AMD or Nvidia), or use the standard Silvery-Windows-x64 download.`r`n"
+    }
     @"
 Silvery ${version}: private meeting notes with a local AI
 
@@ -149,6 +171,7 @@ Silvery ${version}: private meeting notes with a local AI
 2. Install Ollama from https://ollama.com and download a model, for example:  ollama pull qwen3:8b
 3. If no sound comes in when recording: Settings > Privacy & security > Microphone,
    turn on "Let desktop apps access your microphone".
+$gpuNote
 
 User guide: inside Silvery, Help > Silvery User Guide.
 "@ | Set-Content -Encoding UTF8 (Join-Path $stage "README.txt")

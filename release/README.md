@@ -12,6 +12,7 @@ the Releases page. You can also run any of them yourself.
 | `linux-arm64.sh` | Linux on ARM (Ubuntu on Apple-chip Macs, Raspberry Pi 4/5) | Linux arm64, or any computer with Docker | `Silvery-Linux-arm64.tar.gz` |
 | `windows-x64.ps1` | Windows 10/11 on Intel/AMD PCs | a Windows x64 PC (PowerShell) | `Silvery-Windows-x64.zip` |
 | `windows-arm64.ps1` | Windows 11 on ARM PCs | a Windows ARM64 PC (PowerShell) | `Silvery-Windows-arm64.zip` |
+| `windows-x64-gpu.ps1` | Windows 10/11, speech-to-text on the graphics chip (Vulkan) | a Windows x64 PC with the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) | `Silvery-Windows-x64-GPU.zip` |
 
 ```sh
 ./release/macos-apple-silicon.sh     # macOS / Linux (bash)

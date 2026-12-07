@@ -59,6 +59,12 @@ jobs:
           - name: Windows x64
             runner: windows-latest
             script: ./release/windows-x64.ps1
+          # Speech-to-text on the graphics chip (Vulkan). New: if it fails, the release still goes out.
+          - name: Windows x64 GPU
+            runner: windows-latest
+            script: ./release/windows-x64-gpu.ps1
+            vulkan: true
+            experimental: true
           - name: Windows arm64
             runner: windows-11-arm
             script: ./release/windows-arm64.ps1
@@ -138,6 +144,21 @@ jobs:
           "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
           $llvm | Out-File -FilePath $env:GITHUB_PATH -Append
 
+      - name: Vulkan SDK (graphics-chip speech engine)
+        if: matrix.vulkan == true
+        shell: pwsh
+        run: |
+          $v = "1.4.309.0"
+          try {
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkan_sdk.exe" -OutFile "$env:RUNNER_TEMP\vulkan_sdk.exe"
+          } catch {
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanSDK-$v-Installer.exe" -OutFile "$env:RUNNER_TEMP\vulkan_sdk.exe"
+          }
+          & "$env:RUNNER_TEMP\vulkan_sdk.exe" --root "C:\VulkanSDK\$v" --accept-licenses --default-answer --confirm-command install
+          if (-not (Test-Path "C:\VulkanSDK\$v\Bin\glslc.exe")) { throw "The Vulkan SDK didn't install." }
+          "VULKAN_SDK=C:\VulkanSDK\$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\$v\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
       - name: Build (macOS / Linux)
         if: runner.os != 'Windows'
         run: ${{ matrix.script }}
@@ -184,6 +205,7 @@ jobs:
             exit 1
           fi
           [ -f Silvery-Windows-arm64.zip ] || echo "::warning::Windows ARM didn't build (experimental); publishing without it."
+          [ -f Silvery-Windows-x64-GPU.zip ] || echo "::warning::Windows GPU didn't build (experimental); publishing without it."
       - name: Checksums
         run: |
           cd downloads
@@ -216,6 +238,7 @@ jobs:
             | 🍎 Mac with an Apple chip (M1, M2, M3, M4…) | **[Silvery for Mac (Apple chip)](${{ env.BASE }}/Silvery-macOS-AppleSilicon.zip)** |
             | 🍎 Mac with an Intel chip | **[Silvery for Mac (Intel)](${{ env.BASE }}/Silvery-macOS-Intel.zip)** |
             | 🪟 Windows 10/11 PC | **[Silvery for Windows](${{ env.BASE }}/Silvery-Windows-x64.zip)** |
+            | 🪟 Windows 10/11 PC, faster (uses the graphics chip) | [Silvery for Windows (GPU)](${{ env.BASE }}/Silvery-Windows-x64-GPU.zip) |
             | 🪟 Windows 11 on ARM (Snapdragon laptops) | [Silvery for Windows on ARM](${{ env.BASE }}/Silvery-Windows-arm64.zip) |
             | 🐧 Linux PC (Intel/AMD) | **[Silvery for Linux](${{ env.BASE }}/Silvery-Linux-x86_64.tar.gz)** |
             | 🐧 Linux on ARM (Ubuntu on Apple-chip Macs, Raspberry Pi 4/5) | [Silvery for Linux on ARM](${{ env.BASE }}/Silvery-Linux-arm64.tar.gz) |
